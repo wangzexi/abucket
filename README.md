@@ -44,6 +44,9 @@ docker run --rm \
 配置文件由 `ABUCKET_CONFIG` 指定；文件不存在时会生成默认 YAML 配置。运行中的
 配置通过 `/api/config.yaml` 读取和更新，Quark token 刷新后也会写回同一个文件。
 
+Quark API 请求的总超时为 30 秒。对象下载单独使用 30 秒连接超时和 60 秒读停滞
+超时，持续传输的文件不会因超过 30 秒而中断；两类请求沿用挂载中的同一代理配置。
+
 ```bash
 curl -H 'Authorization: Bearer <root-key>' \
   'http://127.0.0.1:9000/api/config.yaml' > config.yaml

@@ -132,6 +132,7 @@ impl QuarkOpenSharedState {
 #[derive(Clone)]
 struct QuarkOpenClient {
     http: Client,
+    download_http: Client,
     config: Arc<Mutex<QuarkOpenConfig>>,
     config_file_path: PathBuf,
     service_config: Arc<RwLock<ServiceConfig>>,
@@ -363,9 +364,9 @@ struct S3List {
 }
 
 impl QuarkBackend {
-    fn http(&self) -> &Client {
+    fn download_http(&self) -> &Client {
         match self {
-            QuarkBackend::Open(client) => &client.http,
+            QuarkBackend::Open(client) => &client.download_http,
         }
     }
 
@@ -2506,7 +2507,7 @@ async fn get_object_bytes(backend: &QuarkBackend, key: &str) -> Result<CachedObj
         .ok_or_else(|| anyhow!("object not found"))?;
     let (url, auth_cookie) = backend.download_request_parts(&file.fid).await?;
     let res = backend
-        .http()
+        .download_http()
         .get(url)
         .header(header::COOKIE, auth_cookie)
         .header(header::REFERER, REFERER)
@@ -2521,7 +2522,16 @@ async fn get_object_bytes(backend: &QuarkBackend, key: &str) -> Result<CachedObj
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(ToString::to_string);
-    let bytes = res.bytes().await?;
+    let bytes = res.bytes().await.map_err(|err| {
+        anyhow!(
+            "Quark object download body failed (timeout={}): {}",
+            err.is_timeout(),
+            err.without_url()
+        )
+    })?;
+    if bytes.len() as i64 != file.size {
+        bail!("Quark object download size mismatch");
+    }
     Ok(CachedObject {
         meta: CacheMeta {
             size: bytes.len() as u64,
@@ -2633,6 +2643,9 @@ async fn read_cached_object(state: &AppState, virtual_path: &str) -> Option<Cach
         return None;
     }
     let bytes = tokio::fs::read(&body_path).await.ok()?;
+    if bytes.len() as u64 != meta.size {
+        return None;
+    }
     Some(CachedObject {
         bytes: Bytes::from(bytes),
         meta,
@@ -4421,6 +4434,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quark_download_can_outlast_api_total_timeout() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\na")
+                .await
+                .unwrap();
+            sleep(Duration::from_secs(31)).await;
+            socket.write_all(b"b").await.unwrap();
+        });
+        let state = test_state();
+        let client = quark_open_client(
+            QuarkOpenConfig {
+                access_token: String::new(),
+                refresh_token: "test-refresh".into(),
+                app_id: String::new(),
+                sign_key: String::new(),
+                refresh_url: String::new(),
+                root_fid: "0".into(),
+                proxy: String::new(),
+            },
+            "/quark",
+            state.state.config_file_path.clone(),
+            state.state.config.clone(),
+            state.state.quark_shared.clone(),
+        )
+        .unwrap();
+        let body = client
+            .download_http
+            .get(format!("http://{address}"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(body, "ab");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cache_roundtrip_and_invalidation_work() {
         let state = test_state();
         let cached = CachedObject {
@@ -4436,6 +4494,14 @@ mod tests {
         let loaded = read_cached_object(&state, "/abucket/demo.txt").await;
         assert!(loaded.is_some());
         assert_eq!(loaded.unwrap().bytes, Bytes::from_static(b"hello cache"));
+
+        let (body_path, _) = cache_paths(&state.cache_dir, "/abucket/demo.txt");
+        tokio::fs::write(body_path, b"truncated").await.unwrap();
+        assert!(
+            read_cached_object(&state, "/abucket/demo.txt")
+                .await
+                .is_none()
+        );
 
         invalidate_cached_object(&state, "/abucket/demo.txt").await;
         assert!(

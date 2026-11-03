@@ -79,16 +79,25 @@ pub(crate) fn client(
     if config.refresh_token.trim().is_empty() {
         bail!("quark_open mount {path} needs options.refresh_token");
     }
-    let mut http = Client::builder()
-        .user_agent("abucket/quark-open")
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .timeout(Duration::from_secs(30));
-    if !config.proxy.trim().is_empty() {
-        http = http.proxy(Proxy::all(&config.proxy)?);
-    }
-    let http = http.build()?;
+    let builder = || -> Result<reqwest::ClientBuilder> {
+        let mut http = Client::builder()
+            .user_agent("abucket/quark-open")
+            .redirect(reqwest::redirect::Policy::limited(10));
+        if !config.proxy.trim().is_empty() {
+            http = http.proxy(Proxy::all(&config.proxy)?);
+        }
+        Ok(http)
+    };
+    let http = builder()?.timeout(Duration::from_secs(30)).build()?;
+    // Object bodies may take longer than an API request. Bound stalled reads,
+    // rather than canceling a download that is still making progress.
+    let download_http = builder()?
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .build()?;
     Ok(QuarkOpenClient {
         http,
+        download_http,
         config: std::sync::Arc::new(tokio::sync::Mutex::new(config)),
         config_file_path,
         service_config,

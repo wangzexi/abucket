@@ -4942,6 +4942,55 @@ mod tests {
         assert!(validate_config(&config).is_err());
     }
 
+    #[test]
+    fn environment_secret_references_survive_config_roundtrip() {
+        let mut config = ServiceConfig::default();
+        config.mounts.push(MountConfig {
+            mount_type: "s3".to_string(),
+            path: "/files".to_string(),
+            root_path: None,
+            options: json!({
+                "endpoint": "https://example.test",
+                "bucket": "files",
+                "access_key": "literal-access",
+                "secret_key": "${PATH}"
+            }),
+        });
+        validate_config(&config).unwrap();
+        let mount = config.mounts.last().unwrap();
+        assert_eq!(
+            crate::mounts::s3::from_mount(mount).unwrap().secret_key,
+            std::env::var("PATH").unwrap()
+        );
+        let serialized = serde_yaml::to_string(&config).unwrap();
+        assert!(!serialized.contains(&std::env::var("PATH").unwrap()));
+        let roundtrip = parse_config_yaml(serialized.as_bytes()).unwrap();
+        assert_eq!(roundtrip, config);
+        assert_eq!(
+            roundtrip.mounts.last().unwrap().options["secret_key"],
+            json!("${PATH}")
+        );
+
+        config.mounts.last_mut().unwrap().options["secret_key"] =
+            json!("${ABUCKET_TEST_MISSING_8AC374DF}");
+        assert!(validate_config(&config).is_err());
+
+        config.mounts.pop();
+        config.mounts.push(MountConfig {
+            mount_type: "github_releases".to_string(),
+            path: "/releases".to_string(),
+            root_path: Some("owner/repo".to_string()),
+            options: json!({"token": "${PATH}"}),
+        });
+        validate_config(&config).unwrap();
+        assert_eq!(
+            crate::mounts::github_releases::from_mount(config.mounts.last().unwrap())
+                .unwrap()
+                .token,
+            Some(std::env::var("PATH").unwrap())
+        );
+    }
+
     #[tokio::test]
     async fn root_route_negotiates_browser_html_and_s3_xml() {
         let state = test_state();

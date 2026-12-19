@@ -45,9 +45,9 @@ pub(crate) fn from_mount(mount: &config::MountConfig) -> Option<S3Config> {
         bucket: options::string(&mount.options, "bucket")?,
         region: options::string(&mount.options, "region")
             .unwrap_or_else(|| "us-east-1".to_string()),
-        access_key: options::string(&mount.options, "access_key")?,
-        secret_key: options::string(&mount.options, "secret_key")?,
-        session_token: options::string(&mount.options, "session_token"),
+        access_key: options::secret(&mount.options, "access_key").ok()??,
+        secret_key: options::secret(&mount.options, "secret_key").ok()??,
+        session_token: options::secret(&mount.options, "session_token").ok()?,
         proxy: options::string(&mount.options, "proxy"),
     })
 }

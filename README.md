@@ -44,6 +44,19 @@ docker run --rm \
 配置文件由 `ABUCKET_CONFIG` 指定；文件不存在时会生成默认 YAML 配置。运行中的
 配置通过 `/api/config.yaml` 读取和更新，Quark token 刷新后也会写回同一个文件。
 
+S3 挂载的 `access_key`、`secret_key`、`session_token` 和 GitHub Releases
+挂载的 `token` 可以直接写值，也可以引用服务进程的环境变量：
+
+```yaml
+options:
+  access_key: ${GARAGE_ACCESS_KEY}
+  secret_key: ${GARAGE_SECRET_KEY}
+```
+
+仅完整值 `${VARIABLE}` 会被替换；要写入字面量 `${VARIABLE}` 可使用 `$${VARIABLE}`。
+环境变量必须存在且非空，引用会保留在配置文件中。Quark token 会自动刷新并写回配置，
+目前不支持环境变量引用。
+
 Quark API 请求的总超时为 30 秒。对象下载单独使用 30 秒连接超时和 60 秒读停滞
 超时，持续传输的文件不会因超过 30 秒而中断；两类请求沿用挂载中的同一代理配置。
 

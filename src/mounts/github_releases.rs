@@ -45,7 +45,7 @@ pub(crate) fn from_mount(mount: &config::MountConfig) -> Option<GithubReleasesCo
 
     Some(GithubReleasesConfig {
         repo,
-        token: options::string(&mount.options, "token"),
+        token: options::secret(&mount.options, "token").ok()?,
         proxy: options::string(&mount.options, "proxy"),
         show_source_code: options::bool(&mount.options, "show_source_code"),
         asset_allow: options::string_list(&mount.options, "asset_allow"),

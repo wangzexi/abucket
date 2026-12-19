@@ -226,6 +226,8 @@ fn config_yaml_comments(public_base_url: &str, config_path: &str) -> String {
 # Disable a mount by commenting it out of this YAML.
 # mounts[].options:
 #   Mount-specific fields live here. Read src/mounts/*.rs for exact meaning.
+#   S3 access_key, secret_key, session_token and github_releases token may use
+#   ${{VARIABLE_NAME}} instead of a literal; the variable must be set.
 #   hide_from_parent: optional boolean. Hides this mount only from its parent directory listing.
 #     Direct requests to path still resolve normally and still use rules.
 #     This is discoverability control, not a security boundary.
@@ -348,13 +350,14 @@ pub(crate) fn validate_config(config: &ServiceConfig) -> Result<()> {
                 {
                     bail!("github_releases needs root_path or options.repo in owner/repo form");
                 }
-                for key in ["repo", "token", "proxy"] {
+                for key in ["repo", "proxy"] {
                     if let Some(value) = mount.options.get(key)
                         && !value.is_string()
                     {
                         bail!("options.{key} must be a string");
                     }
                 }
+                crate::mounts::options::secret(&mount.options, "token")?;
                 if let Some(proxy) = mount.options.get("proxy").and_then(|value| value.as_str()) {
                     validate_http_url(proxy, "options.proxy")?;
                 }
@@ -388,15 +391,7 @@ pub(crate) fn validate_config(config: &ServiceConfig) -> Result<()> {
                 if let Some(root_path) = mount.root_path.as_deref() {
                     validate_abs_path(root_path, "root_path")?;
                 }
-                for key in [
-                    "endpoint",
-                    "bucket",
-                    "region",
-                    "access_key",
-                    "secret_key",
-                    "session_token",
-                    "proxy",
-                ] {
+                for key in ["endpoint", "bucket", "region", "proxy"] {
                     if let Some(value) = mount.options.get(key)
                         && !value.is_string()
                     {
@@ -414,27 +409,12 @@ pub(crate) fn validate_config(config: &ServiceConfig) -> Result<()> {
                         bail!("s3 mounts need options.{key}");
                     }
                 }
-                if mount
-                    .options
-                    .get("access_key")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty())
-                    .is_none()
-                {
-                    bail!("s3 mounts need options.access_key");
+                for key in ["access_key", "secret_key"] {
+                    if crate::mounts::options::secret(&mount.options, key)?.is_none() {
+                        bail!("s3 mounts need options.{key}");
+                    }
                 }
-                if mount
-                    .options
-                    .get("secret_key")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty())
-                    .is_none()
-                {
-                    bail!("s3 mounts need options.secret_key");
-                }
-                if let Some(endpoint) = mount.options.get("endpoint").and_then(Value::as_str) {
-                    validate_http_url(endpoint, "options.endpoint")?;
-                }
+                crate::mounts::options::secret(&mount.options, "session_token")?;
                 if let Some(proxy) = mount.options.get("proxy").and_then(Value::as_str) {
                     validate_http_url(proxy, "options.proxy")?;
                 }

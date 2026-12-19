@@ -33,7 +33,6 @@ flowchart LR
 ```bash
 docker run --rm \
   -p 9000:9000 \
-  -e ABUCKET_ROOT_KEY='RofCYxijYM' \
   -e ABUCKET_CONFIG='/data/config.yaml' \
   -v abucket-data:/data \
   ghcr.io/wangzexi/abucket:latest
@@ -61,11 +60,11 @@ Quark API 请求的总超时为 30 秒。对象下载单独使用 30 秒连接�
 超时，持续传输的文件不会因超过 30 秒而中断；两类请求沿用挂载中的同一代理配置。
 
 ```bash
-curl -H 'Authorization: Bearer <root-key>' \
+curl -u '<id>:<secret>' \
   'http://127.0.0.1:9000/api/config.yaml' > config.yaml
 
 curl -X PUT \
-  -H 'Authorization: Bearer <root-key>' \
+  -u '<id>:<secret>' \
   --data-binary @config.yaml \
   'http://127.0.0.1:9000/api/config.yaml'
 ```
@@ -83,24 +82,38 @@ mounts:
       access_key: 20i9WXV8Tx
       secret_key: lrV7zeNdkL
 users:
-  - name: public
-    key: Ok4t2IR4Bp
+  - access_key_id: admin
+    secret_access_key: ${ABUCKET_ADMIN_SECRET}
+  - access_key_id: public
+    secret_access_key: ${ABUCKET_PUBLIC_SECRET}
 rules:
-  - user: root
+  - user: admin
     paths: [/, /*]
     actions: [ListBucket, HeadObject, GetObject, PutObject, DeleteObject]
+  - user: admin
+    paths: [/api/config.yaml]
+    actions: [GetObject, PutObject]
   - user: anonymous
     paths: [/]
     actions: [ListBucket]
   - user: public
-    paths: [/public, /public/*]
+    paths: [/, /public, /public/*]
     actions: [ListBucket, HeadObject, GetObject, PutObject]
 cache:
   enabled: true
   ttl_seconds: 600
 ```
 
-内置用户有两个：`root` 来自 `ABUCKET_ROOT_KEY`，拥有管理入口；`anonymous` 是未带 key 的访问。它们都不用写进 `users`。`rules` 只授权；可写路径还需要实际可写 mount。
+Web 和 S3 共用同一套用户凭证。Web 输入 Access Key ID 和 Secret Access Key，
+普通 HTTP API 使用 Basic，S3 客户端使用请求头中的 SigV4 签名。远程访问请使用 HTTPS。
+`anonymous` 表示未携带凭证的请求。带了错误凭证的请求会被拒绝。
+
+配置读写需要规则明确列出配置挂载路径。上例里的 `admin` 是一个自定义 ID，
+可以读取和保存配置。配置读取会保留环境变量引用，省略明文密钥。保存时省略现有用户
+或挂载的密钥字段会保留原值。首次配置用户，或仅提供文件服务时，可以直接编辑本地 YAML。
+
+旧单 Key、`key_hash` 和 `ABUCKET_ROOT_KEY` 已移除。使用旧配置的实例可先删除旧用户
+及对应规则，再按需要添加新的 ID 和 Secret。挂载本身的配置可以沿用。
 
 完整配置注释由代码生成：看 `src/config.rs` 的 `config_yaml_comments()` 和 `validate_config()`。Mount 配置看 `src/mounts/*.rs`。
 

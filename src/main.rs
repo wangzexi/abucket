@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod auth;
 mod config;
 mod mounts;
 mod ui;
@@ -14,24 +15,27 @@ mod ui;
 #[cfg(test)]
 use crate::mounts::resolve_remote_key;
 use crate::mounts::{
-    GithubReleasesConfig, QuarkOpenConfig, ResolvedMount, S3Config, backend_from_mount,
-    github_client, quark_open_client, resolve_github_release_mounts, resolve_mount,
+    GithubReleasesConfig, QuarkOpenConfig, ResolvedMount, S3Config, github_client,
+    quark_open_client, resolve_github_release_mounts, resolve_mount,
 };
 use anyhow::{Context, Result, anyhow, bail};
+use auth::{ANONYMOUS, authenticate};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, RawQuery, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    extract::{DefaultBodyLimit, OriginalUri, Path, RawQuery, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::any,
 };
 use base64::{Engine as _, engine::general_purpose};
 use config::{
-    ServiceConfig, commented_yaml, config_path, hash_key, load_or_init_config, normalize_config,
-    parse_config_yaml, save_config_to_file,
+    ServiceConfig, commented_yaml, config_path, load_or_init_config, normalize_config,
+    parse_config_yaml, retain_hidden_secrets, save_config_to_file,
 };
-use futures_util::{StreamExt, TryStreamExt};
+#[cfg(test)]
+use futures_util::StreamExt;
+use futures_util::TryStreamExt;
 use reqwest::{Client, Proxy, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -52,7 +56,6 @@ const OPEN_API: &str = "https://open-api-drive.quark.cn";
 struct AppState {
     config: Arc<RwLock<ServiceConfig>>,
     config_file_path: PathBuf,
-    root_key: Option<String>,
     cache_dir: PathBuf,
     multipart_dir: PathBuf,
     quark_shared: Arc<QuarkOpenSharedState>,
@@ -980,10 +983,6 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&cache_dir)?;
     let config = load_or_init_config(&config_file_path)?;
     info!(config = %config_file_path.display(), "loaded abucket configuration");
-    let root_key = env::var("ABUCKET_ROOT_KEY").ok();
-    if root_key.is_none() {
-        warn!("ABUCKET_ROOT_KEY is not set; only explicit auth rules will grant access");
-    }
     let bind: SocketAddr = env::var("BIND")
         .unwrap_or_else(|_| "127.0.0.1:9000".into())
         .parse()?;
@@ -991,7 +990,6 @@ async fn main() -> Result<()> {
     let state = AppState {
         config: Arc::new(RwLock::new(config)),
         config_file_path,
-        root_key,
         cache_dir,
         multipart_dir,
         quark_shared: Arc::new(QuarkOpenSharedState::default()),
@@ -1138,16 +1136,19 @@ fn is_bucket_root_request(
 
 async fn root_handler(
     State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
     RawQuery(raw_query): RawQuery,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    let _bucket = state_bucket(&state).await;
-    let config_path = state_config_path(&state).await;
+    let bucket = state_bucket(&state).await;
+    let Some(user) = request_user(&state, &method, &uri, &headers, &[]).await else {
+        return access_denied_response(&state, &headers, &bucket).await;
+    };
     let raw_query = raw_query.unwrap_or_default();
     let params = parse_query(&raw_query);
-    if method == Method::HEAD {
-        return StatusCode::OK.into_response();
+    if method == Method::HEAD || params.contains_key("location") && method == Method::GET {
+        return bucket_metadata(&state, &method, &headers, &bucket, &user).await;
     }
     if method != Method::GET {
         return s3_error(
@@ -1156,26 +1157,38 @@ async fn root_handler(
             "unsupported method",
         );
     }
-    if method == Method::GET && wants_html(&headers) {
+    if wants_html(&headers) {
+        let config_path = state_config_path(&state).await;
         return html_response(StatusCode::OK, file_browser_html(&config_path));
     }
-    if params.contains_key("location") {
-        return xml_response(
-            StatusCode::OK,
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+    list_objects(state, raw_query, "/", &headers, &user).await
+}
+
+async fn bucket_metadata(
+    state: &AppState,
+    method: &Method,
+    headers: &HeaderMap,
+    bucket: &str,
+    user: &str,
+) -> Response {
+    if !is_authorized(state, user, "ListBucket", "/").await {
+        return access_denied_response(state, headers, bucket).await;
+    }
+    if *method == Method::HEAD {
+        return StatusCode::OK.into_response();
+    }
+    xml_response(
+        StatusCode::OK,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>"#
-                .to_string(),
-        );
-    }
-    if is_list_query(&params) {
-        return list_objects(state, raw_query, "/", &headers).await;
-    }
-    list_objects(state, raw_query, "/", &headers).await
+            .to_string(),
+    )
 }
 
 async fn config_handler(
     state: &AppState,
     method: Method,
+    uri: &Uri,
     headers: &HeaderMap,
     body: Bytes,
     virtual_path: &str,
@@ -1183,25 +1196,52 @@ async fn config_handler(
     let public_base_url = request_public_base_url(headers);
     match method {
         Method::GET => {
-            if !is_authorized(state, headers, "GetObject", virtual_path).await {
+            let config = state.config.read().await;
+            let Some(user) = authenticate(&config, &method, uri, headers, &body).filter(|user| {
+                matches!(
+                    resolve_mount(&config, virtual_path),
+                    Some(ResolvedMount::SystemConfig { .. })
+                ) && policy_allows(&config, user, "GetObject", virtual_path)
+            }) else {
+                drop(config);
                 let bucket = state_bucket(state).await;
                 return access_denied_response(state, headers, &bucket).await;
-            }
-            let config = state.config.read().await.clone();
-            match commented_yaml(&config, &public_base_url, virtual_path) {
-                Ok(yaml) => yaml_response(StatusCode::OK, yaml),
-                Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
-            }
+            };
+            let mut response = config_response(&config, &public_base_url, virtual_path);
+            let methods = if policy_allows(&config, user, "PutObject", virtual_path) {
+                "GET, PUT"
+            } else {
+                "GET"
+            };
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static(methods));
+            response
         }
         Method::PUT => {
-            if !is_authorized(state, headers, "PutObject", virtual_path).await {
+            let mut current = state.config.write().await;
+            if !can_access_config(
+                &current,
+                &method,
+                uri,
+                headers,
+                &body,
+                "PutObject",
+                virtual_path,
+            ) {
+                drop(current);
                 let bucket = state_bucket(state).await;
                 return access_denied_response(state, headers, &bucket).await;
             }
-            let config: ServiceConfig = match parse_config_yaml(&body) {
+            let body = match decode_request_body(headers, body) {
+                Ok(body) => body,
+                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+            };
+            let mut config = match parse_config_yaml(&body) {
                 Ok(config) => config,
                 Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
             };
+            retain_hidden_secrets(&mut config, &current);
             let config = match normalize_config(config) {
                 Ok(config) => config,
                 Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
@@ -1209,13 +1249,10 @@ async fn config_handler(
             if let Err(err) = save_config_to_file(&state.config_file_path, &config) {
                 return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string());
             }
-            *state.config.write().await = config.clone();
+            *current = config;
+            drop(current);
             clear_cache_dir(state).await;
-            let config_path = state_config_path(state).await;
-            match commented_yaml(&config, &public_base_url, &config_path) {
-                Ok(yaml) => yaml_response(StatusCode::OK, yaml),
-                Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
-            }
+            StatusCode::NO_CONTENT.into_response()
         }
         _ => json_error(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -1224,14 +1261,27 @@ async fn config_handler(
     }
 }
 
-async fn system_file_handler(
-    state: &AppState,
-    method: Method,
+fn can_access_config(
+    config: &ServiceConfig,
+    method: &Method,
+    uri: &Uri,
     headers: &HeaderMap,
-    body: Bytes,
-    virtual_path: &str,
-) -> Response {
-    config_handler(state, method, headers, body, virtual_path).await
+    body: &[u8],
+    action: &str,
+    path: &str,
+) -> bool {
+    matches!(
+        resolve_mount(config, path),
+        Some(ResolvedMount::SystemConfig { .. })
+    ) && authenticate(config, method, uri, headers, body)
+        .is_some_and(|user| policy_allows(config, user, action, path))
+}
+
+fn config_response(config: &ServiceConfig, public_base_url: &str, path: &str) -> Response {
+    match commented_yaml(config, public_base_url, path) {
+        Ok(yaml) => yaml_response(StatusCode::OK, yaml),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
 }
 
 fn request_public_base_url(headers: &HeaderMap) -> String {
@@ -1254,12 +1304,16 @@ fn request_public_base_url(headers: &HeaderMap) -> String {
 async fn object_handler(
     State(state): State<AppState>,
     Path(path): Path<String>,
+    OriginalUri(uri): OriginalUri,
     RawQuery(raw_query): RawQuery,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let bucket = state_bucket(&state).await;
+    let Some(user) = request_user(&state, &method, &uri, &headers, &body).await else {
+        return access_denied_response(&state, &headers, &bucket).await;
+    };
     let path = percent_decode_path(&path);
     let has_trailing_slash = path.ends_with('/') && !path.is_empty();
     let raw_query = raw_query.unwrap_or_default();
@@ -1274,45 +1328,43 @@ async fn object_handler(
     );
     let is_bucket_root = is_bucket_root_request(&path, &bucket, &method, &headers, &params);
     if is_bucket_root {
-        if params.contains_key("location") {
-            return xml_response(
-                StatusCode::OK,
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>"#
-                    .to_string(),
-            );
-        }
-        if method == Method::HEAD {
-            return StatusCode::OK.into_response();
+        if method == Method::HEAD || params.contains_key("location") && method == Method::GET {
+            return bucket_metadata(&state, &method, &headers, &bucket, &user).await;
         }
         if method == Method::PUT && params.keys().all(|key| key == "x-id") {
-            if !is_authorized(&state, &headers, "PutObject", "/").await {
+            if !is_authorized(&state, &user, "PutObject", "/").await {
                 return access_denied_response(&state, &headers, &bucket).await;
             }
             return StatusCode::OK.into_response();
         }
     }
     if method == Method::GET && wants_html(&headers) {
-        if let Some(response) = browser_directory_index(&state, &virtual_path, &headers).await {
+        if let Some(response) =
+            browser_directory_index(&state, &virtual_path, &headers, &user).await
+        {
             return response;
         }
         let config = state.config.read().await;
         let is_virtual_dir = has_virtual_directory(&config, &virtual_path);
         drop(config);
         if is_virtual_dir || has_trailing_slash {
-            return browser_directory(&state, &virtual_path, &headers, true).await;
+            let config_path = state_config_path(&state).await;
+            return html_response(StatusCode::OK, file_browser_html(&config_path));
         }
     }
     if virtual_path == "/" {
         if is_list_query(&params) {
-            return list_objects(state, raw_query, &virtual_path, &headers).await;
+            return list_objects(state, raw_query, &virtual_path, &headers, &user).await;
         }
         return s3_error(StatusCode::NOT_FOUND, "NoSuchKey", "key not found");
     }
     if method == Method::GET && (has_trailing_slash || is_list_query(&params)) {
-        return list_objects(state, raw_query, &virtual_path, &headers).await;
+        return list_objects(state, raw_query, &virtual_path, &headers, &user).await;
     }
     if method == Method::HEAD && has_trailing_slash {
+        if !is_authorized(&state, &user, "ListBucket", &virtual_path).await {
+            return access_denied_response(&state, &headers, &bucket).await;
+        }
         return StatusCode::OK.into_response();
     }
     if method == Method::PUT && has_trailing_slash {
@@ -1325,6 +1377,10 @@ async fn object_handler(
 
     let config = state.config.read().await;
     let resolved_mount = resolve_mount(&config, &virtual_path);
+    if let Some(ResolvedMount::SystemConfig { virtual_path }) = resolved_mount {
+        drop(config);
+        return config_handler(&state, method, &uri, &headers, body, &virtual_path).await;
+    }
     let action = match method {
         Method::GET => "GetObject",
         Method::HEAD => "HeadObject",
@@ -1332,7 +1388,8 @@ async fn object_handler(
         Method::DELETE => "DeleteObject",
         _ => "Unknown",
     };
-    if !is_authorized(&state, &headers, action, &virtual_path).await {
+    if !policy_allows(&config, &user, action, &virtual_path) {
+        drop(config);
         return access_denied_response(&state, &headers, &bucket).await;
     }
     let mount = match resolved_mount {
@@ -1360,10 +1417,7 @@ async fn object_handler(
             };
             (remote_key, QuarkBackend::Open(quark))
         }
-        ResolvedMount::SystemConfig { virtual_path } => {
-            drop(config);
-            return system_file_handler(&state, method, &headers, body, &virtual_path).await;
-        }
+        ResolvedMount::SystemConfig { .. } => unreachable!(),
         ResolvedMount::UrlTree { url, proxy, size } => {
             drop(config);
             return url_object(method, &headers, &virtual_path, url, proxy, size).await;
@@ -1483,6 +1537,7 @@ async fn list_objects(
     raw_query: String,
     base_virtual_path: &str,
     headers: &HeaderMap,
+    user: &str,
 ) -> Response {
     let bucket = state_bucket(&state).await;
     let params = parse_query(&raw_query);
@@ -1515,17 +1570,14 @@ async fn list_objects(
         prefix.clone()
     };
 
-    let user = resolve_user(&state, headers).await;
-    let config = state.config.read().await;
-    if !policy_allows(&config, &user, "ListBucket", &virtual_prefix) {
-        drop(config);
+    let config = state.config.read().await.clone();
+    if !policy_allows(&config, user, "ListBucket", &virtual_prefix) {
         return access_denied_response(&state, headers, &bucket).await;
     }
-    drop(config);
-
     let list_cache_key = tree_list_cache_key(
         &bucket,
-        &user,
+        user,
+        &config.rules,
         &virtual_prefix,
         &prefix,
         delimiter.as_deref(),
@@ -1536,7 +1588,6 @@ async fn list_objects(
         return cached_list_response(cached);
     }
 
-    let config = state.config.read().await;
     let github_release_mounts = resolve_github_release_mounts(&config, &virtual_prefix);
     if !github_release_mounts.is_empty()
         && github_release_mounts
@@ -1544,7 +1595,7 @@ async fn list_objects(
             .all(|(rest, _)| rest.trim_matches('/').is_empty())
     {
         let (synthetic_entries, synthetic_prefixes) =
-            synthetic_mount_listing(&config, &user, &prefix, delimiter.as_deref());
+            synthetic_mount_listing(&config, user, &prefix, delimiter.as_deref());
         drop(config);
         return list_github_releases_many(
             &state,
@@ -1613,9 +1664,9 @@ async fn list_objects(
             config: s3_config,
         }) => {
             let synthetic_listing =
-                synthetic_mount_listing(&config, &user, &prefix, delimiter.as_deref());
+                synthetic_mount_listing(&config, user, &prefix, delimiter.as_deref());
             let hidden_listing_identities =
-                hidden_mount_identities(&config, &user, &prefix, delimiter.as_deref());
+                hidden_mount_identities(&config, user, &prefix, delimiter.as_deref());
             drop(config);
             return list_s3_mount(
                 &state,
@@ -1636,7 +1687,7 @@ async fn list_objects(
         }
         None => {
             let (entries, common_prefixes) =
-                synthetic_mount_listing(&config, &user, &prefix, delimiter.as_deref());
+                synthetic_mount_listing(&config, user, &prefix, delimiter.as_deref());
             if !entries.is_empty() || !common_prefixes.is_empty() {
                 drop(config);
                 let xml = list_xml_string(
@@ -2711,14 +2762,23 @@ where
 fn tree_list_cache_key(
     bucket: &str,
     user: &str,
+    rules: &[config::AuthRule],
     resource: &str,
     prefix: &str,
     delimiter: Option<&str>,
     max_keys: usize,
     offset: usize,
 ) -> String {
+    // Parent listings contain child mounts selected by the user's rules.
+    let rules = rules
+        .iter()
+        .filter(|rule| rule.user == user)
+        .collect::<Vec<_>>();
+    let policy = hex::encode(Sha256::digest(
+        serde_json::to_vec(&rules).expect("authorization rules serialize as JSON"),
+    ));
     format!(
-        "/.abucket/cache/tree/ListBucket/bucket={bucket}/user={user}/resource={resource}/prefix={prefix}/delimiter={}/max={max_keys}/offset={offset}",
+        "/.abucket/cache/tree/ListBucket/bucket={bucket}/user={user}/policy={policy}/resource={resource}/prefix={prefix}/delimiter={}/max={max_keys}/offset={offset}",
         delimiter.unwrap_or("")
     )
 }
@@ -3622,54 +3682,17 @@ fn safe_upload_id(upload_id: &str) -> String {
         .collect()
 }
 
-async fn browser_directory(
-    state: &AppState,
-    virtual_path: &str,
-    headers: &HeaderMap,
-    synthetic: bool,
-) -> Response {
-    let config_path = state_config_path(state).await;
-    let html = || html_response(StatusCode::OK, file_browser_html(&config_path));
-    if synthetic || virtual_path == "/" {
-        return html();
-    }
-    if !is_authorized(state, headers, "ListBucket", virtual_path).await {
-        return html();
-    }
-    let Some(index_key) = find_directory_index(state, virtual_path).await else {
-        return html();
-    };
-    let index_path = format!("/{index_key}");
-    if !is_authorized(state, headers, "GetObject", &index_path).await {
-        return html();
-    }
-    let config = state.config.read().await;
-    let Some((remote_key, backend)) = resolve_mount(&config, &index_path).and_then(|mount| {
-        backend_from_mount(
-            state.config_file_path.clone(),
-            state.config.clone(),
-            state.quark_shared.clone(),
-            mount,
-        )
-    }) else {
-        return html();
-    };
-    match get_object_cached(state, &backend, &index_path, &remote_key, headers).await {
-        Ok(resp) => resp,
-        Err(_) => html(),
-    }
-}
-
 async fn browser_directory_index(
     state: &AppState,
     virtual_path: &str,
     headers: &HeaderMap,
+    user: &str,
 ) -> Option<Response> {
     let index_path = directory_index_path(virtual_path);
-    if !is_authorized(state, headers, "GetObject", &index_path).await {
+    let config = state.config.read().await;
+    if !policy_allows(&config, user, "GetObject", &index_path) {
         return None;
     }
-    let config = state.config.read().await;
     let mount = resolve_mount(&config, &index_path)?;
     drop(config);
     match mount {
@@ -3714,81 +3737,42 @@ fn directory_index_path(virtual_path: &str) -> String {
     }
 }
 
-async fn find_directory_index(state: &AppState, virtual_path: &str) -> Option<String> {
-    let prefix = virtual_path.trim_matches('/');
-    let config = state.config.read().await;
-    let (remote_key, backend) = backend_from_mount(
-        state.config_file_path.clone(),
-        state.config.clone(),
-        state.quark_shared.clone(),
-        resolve_mount(&config, &format!("/{prefix}"))?,
-    )?;
-    drop(config);
-    let fid = backend.resolve_dir(&remote_key, false).await.ok()?;
-    let mut candidates = backend
-        .list_files(&fid)
-        .await
-        .ok()?
-        .into_iter()
-        .filter(|f| f.file && f.file_name.starts_with("index"))
-        .map(|f| {
-            if prefix.is_empty() {
-                f.file_name
-            } else {
-                format!("{prefix}/{}", f.file_name)
-            }
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by(|a, b| {
-        let a_base = a.rsplit('/').next().unwrap_or(a);
-        let b_base = b.rsplit('/').next().unwrap_or(b);
-        (a_base != "index", a).cmp(&(b_base != "index", b))
-    });
-    candidates.into_iter().next()
-}
-
-async fn is_authorized(
+async fn request_user(
     state: &AppState,
+    method: &Method,
+    uri: &Uri,
     headers: &HeaderMap,
-    action: &str,
-    resource: &str,
-) -> bool {
-    let user = resolve_user(state, headers).await;
+    body: &[u8],
+) -> Option<String> {
     let config = state.config.read().await;
-    policy_allows(&config, &user, action, resource)
+    authenticate(&config, method, uri, headers, body).map(str::to_string)
 }
 
-async fn resolve_user(state: &AppState, headers: &HeaderMap) -> String {
-    let Some(token) = request_access_key(headers) else {
-        return "anonymous".to_string();
-    };
-    if state.root_key.as_deref() == Some(token.as_str()) {
-        return "root".to_string();
-    }
-    let hash = hash_key(&token);
+async fn is_authorized(state: &AppState, user: &str, action: &str, resource: &str) -> bool {
     let config = state.config.read().await;
-    config
-        .users
-        .iter()
-        .find(|key| key.enabled && key.key_hash == hash)
-        .map(|key| key.name.clone())
-        .unwrap_or_else(|| "anonymous".to_string())
+    policy_allows(&config, user, action, resource)
 }
 
 fn policy_allows(config: &ServiceConfig, user: &str, action: &str, resource: &str) -> bool {
-    if user == "root" {
-        return true;
-    }
+    let is_config = config.mounts.iter().any(|mount| {
+        mount.mount_type == "system_config"
+            && mounts::normalize_virtual_path(&mount.path)
+                == mounts::normalize_virtual_path(resource)
+    });
     config.rules.iter().any(|rule| {
         rule.user == user
             && rule
                 .actions
                 .iter()
                 .any(|candidate| candidate == "*" || candidate == action)
-            && rule
-                .paths
-                .iter()
-                .any(|candidate| resource_matches(candidate, resource))
+            && rule.paths.iter().any(|candidate| {
+                if is_config {
+                    user != ANONYMOUS
+                        && candidate.trim_end_matches('/') == resource.trim_end_matches('/')
+                } else {
+                    resource_matches(candidate, resource)
+                }
+            })
     })
 }
 
@@ -3850,31 +3834,7 @@ fn proof_code(body: &Bytes, proof_seed: &str) -> Result<String> {
     Ok(general_purpose::STANDARD.encode(&body[index..end]))
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn request_access_key(headers: &HeaderMap) -> Option<String> {
-    bearer_token(headers).or_else(|| aws_access_key(headers))
-}
-
-fn aws_access_key(headers: &HeaderMap) -> Option<String> {
-    let auth = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())?;
-    let credential = auth
-        .split([',', ' '])
-        .map(str::trim)
-        .find_map(|part| part.strip_prefix("Credential="))?;
-    credential.split('/').next().map(str::to_string)
-}
-
+#[cfg(test)]
 fn list_xml_entries(
     bucket: &str,
     prefix: &str,
@@ -3981,7 +3941,10 @@ fn json_error(status: StatusCode, message: &str) -> Response {
 fn yaml_response(status: StatusCode, yaml: String) -> Response {
     (
         status,
-        [(header::CONTENT_TYPE, "application/yaml; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "application/yaml; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         yaml,
     )
         .into_response()
@@ -4162,10 +4125,13 @@ fn decode_request_body(headers: &HeaderMap, body: Bytes) -> Result<Bytes> {
         if size == 0 {
             break;
         }
-        if pos + size + 2 > body.len() || &body[pos + size..pos + size + 2] != b"\r\n" {
+        let Some((chunk, rest)) = body[pos..].split_at_checked(size) else {
+            bail!("invalid aws-chunked body");
+        };
+        if !rest.starts_with(b"\r\n") {
             bail!("invalid aws-chunked body");
         }
-        out.extend_from_slice(&body[pos..pos + size]);
+        out.extend_from_slice(chunk);
         pos += size + 2;
     }
 
@@ -4293,9 +4259,7 @@ fn xml_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{
-        AuthRule, CacheConfig, KeyConfig, MountConfig, default_mounts, validate_config,
-    };
+    use crate::config::{AuthRule, CacheConfig, MountConfig, UserConfig, validate_config};
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use std::ops::Deref;
@@ -4396,7 +4360,17 @@ mod tests {
             chrono_millis(),
             id
         ));
-        let config = load_or_init_config(&config_file_path).unwrap();
+        let mut config = load_or_init_config(&config_file_path).unwrap();
+        config.users.push(UserConfig {
+            access_key_id: "test-admin".to_string(),
+            secret_access_key: Some("test-admin-secret".to_string()),
+            enabled: true,
+        });
+        config.rules.push(AuthRule {
+            user: "test-admin".to_string(),
+            paths: vec!["/*".to_string(), "/api/config.yaml".to_string()],
+            actions: vec!["*".to_string()],
+        });
         let multipart_dir = std::env::temp_dir().join(format!(
             "abucket-test-multipart-{}-{}-{}",
             std::process::id(),
@@ -4417,10 +4391,20 @@ mod tests {
                 cache_dir,
                 multipart_dir,
                 config_file_path,
-                root_key: Some("root-test-key".to_string()),
                 quark_shared: Arc::new(QuarkOpenSharedState::default()),
             },
         }
+    }
+
+    fn basic(id: &str, secret: &str) -> String {
+        format!(
+            "Basic {}",
+            general_purpose::STANDARD.encode(format!("{id}:{secret}"))
+        )
+    }
+
+    fn test_admin() -> String {
+        basic("test-admin", "test-admin-secret")
     }
 
     async fn response_text(response: Response) -> String {
@@ -4885,43 +4869,9 @@ mod tests {
     }
 
     #[test]
-    fn key_is_hashed_and_not_serialized() {
-        let config = ServiceConfig {
-            bucket: "abucket".to_string(),
-            mounts: default_mounts(),
-            users: vec![KeyConfig {
-                name: "reader".to_string(),
-                key_hash: String::new(),
-                key_hint: String::new(),
-                enabled: true,
-                key: Some("reader-secret".to_string()),
-            }],
-            rules: vec![AuthRule {
-                user: "reader".to_string(),
-                actions: vec!["ListBucket".to_string()],
-                paths: vec!["/*".to_string()],
-            }],
-            cache: CacheConfig::default(),
-        };
-        let config = normalize_config(config).expect("valid config");
-        let key = &config.users[0];
-        assert!(key.key_hash.starts_with("sha256:"));
-        assert_eq!(key.key_hint, "read...cret");
-        let raw = serde_json::to_string(&config).unwrap();
-        assert!(!raw.contains("reader-secret"));
-        assert!(!raw.contains("\"key\""));
-    }
-
-    #[test]
-    fn aws_sigv4_credential_can_act_as_service_key() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static(
-                "AWS4-HMAC-SHA256 Credential=reader-key/20260521/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc",
-            ),
-        );
-        assert_eq!(request_access_key(&headers).as_deref(), Some("reader-key"));
+    fn single_key_user_config_is_rejected() {
+        let old = b"users:\n  - name: reader\n    key_hash: sha256:old\n";
+        assert!(parse_config_yaml(old).is_err());
     }
 
     #[test]
@@ -5011,7 +4961,7 @@ mod tests {
         assert_eq!(html_resp.status(), StatusCode::OK);
         let html = response_text(html_resp).await;
         assert!(html.contains("abucket"));
-        assert!(html.contains("abucket_key"));
+        assert!(html.contains("abucket_credentials"));
 
         let xml_resp = app
             .oneshot(
@@ -5073,7 +5023,7 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/abucket?x-id=CreateBucket")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5087,6 +5037,7 @@ mod tests {
                 Request::builder()
                     .method(Method::HEAD)
                     .uri("/abucket")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5098,6 +5049,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/abucket?location=")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5118,7 +5070,7 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/missing-large.bin")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::from(body))
                     .unwrap(),
             )
@@ -5283,7 +5235,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn config_api_yaml_requires_root_hashes_key_and_rejects_invalid_config() {
+    async fn config_api_checks_permissions_hides_secrets_and_rejects_invalid_config() {
         let state = test_state();
         let app = build_app(state.app_state());
 
@@ -5305,7 +5257,7 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/config.yaml")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::from(
                         r#"mounts:
   - type: quark_open
@@ -5330,9 +5282,13 @@ mounts:
   - type: system_config
     path: /api/config.yaml
 users:
-    - name: reader
-      key: reader-test-key
+    - access_key_id: test-admin
+    - access_key_id: reader
+      secret_access_key: reader-test-key
 rules:
+    - user: test-admin
+      paths: [/api/config.yaml]
+      actions: [GetObject, PutObject]
     - user: reader
       paths: [/*]
       actions: [ListBucket]
@@ -5345,24 +5301,20 @@ cache:
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/config.yaml")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::from(good_config))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(put.status(), StatusCode::OK);
-        let put_body = response_text(put).await;
-        assert!(put_body.contains("# mounts[].path"));
-        assert!(put_body.contains("key_hash: sha256:"));
-        assert!(!put_body.contains("reader-test-key"));
-        assert!(!put_body.contains("\nkey:"));
+        assert_eq!(put.status(), StatusCode::NO_CONTENT);
 
         let get = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/config.yaml")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5370,9 +5322,45 @@ cache:
             .unwrap();
         assert_eq!(get.status(), StatusCode::OK);
         let get_body = response_text(get).await;
-        assert!(get_body.contains("name: reader"));
+        assert!(get_body.contains("access_key_id: reader"));
         assert!(!get_body.contains("reader-test-key"));
         assert!(!get_body.contains("\nkey:"));
+    }
+
+    #[tokio::test]
+    async fn file_wildcard_cannot_read_or_write_config() {
+        let state = test_state();
+        {
+            let mut config = state.config.write().await;
+            config.rules[0].paths = vec!["/*".to_string()];
+        }
+        let app = build_app(state.app_state());
+        for method in [Method::GET, Method::PUT] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/api/config.yaml")
+                        .header(header::AUTHORIZATION, test_admin())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let old_key = app
+            .oneshot(
+                Request::builder()
+                    .uri("/?list-type=2")
+                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_key.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -5390,10 +5378,13 @@ mounts:
   - type: system_config
     path: /api/config.yaml
 users:
-    # key is accepted only on write and removed on read.
-    - name: yaml-reader
-      key: yaml-reader-key
+    - access_key_id: test-admin
+    - access_key_id: yaml-reader
+      secret_access_key: yaml-reader-key
 rules:
+    - user: test-admin
+      paths: [/api/config.yaml]
+      actions: [GetObject, PutObject]
     - user: yaml-reader
       paths: [/*]
       actions: [ListBucket, GetObject]
@@ -5406,22 +5397,20 @@ cache:
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/config.yaml")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::from(yaml_config))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(put.status(), StatusCode::OK);
-        let put_body = response_text(put).await;
-        assert!(put_body.contains("sha256:"));
-        assert!(!put_body.contains("yaml-reader-key"));
+        assert_eq!(put.status(), StatusCode::NO_CONTENT);
 
         let get = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/config.yaml")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5436,10 +5425,30 @@ cache:
         );
         let body = response_text(get).await;
         assert!(body.contains("# mounts[].path"));
-        assert!(body.contains("name: yaml-reader"));
-        assert!(body.contains("key_hash: sha256:"));
+        assert!(body.contains("access_key_id: yaml-reader"));
         assert!(!body.contains("yaml-reader-key"));
-        assert!(!body.contains("\nkey:"));
+        assert!(!body.contains("\n    secret_access_key:"));
+        let roundtrip = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/config.yaml")
+                    .header(header::AUTHORIZATION, test_admin())
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(roundtrip.status(), StatusCode::NO_CONTENT);
+        let config = state.config.read().await;
+        assert_eq!(
+            config.users[1].secret_access_key.as_deref(),
+            Some("yaml-reader-key")
+        );
+        assert_eq!(
+            config.mounts[0].options["refresh_token"],
+            "test-refresh-token"
+        );
     }
 
     #[tokio::test]
@@ -5456,8 +5465,8 @@ mounts:
   - type: system_config
     path: /api/config.yaml
 users:
-    - name: config-editor
-      key: config-editor-key
+    - access_key_id: config-editor
+      secret_access_key: config-editor-key
 rules:
     - user: config-editor
       paths: [/api/config.yaml]
@@ -5471,13 +5480,13 @@ cache:
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/config.yaml")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::from(delegated_config))
                     .unwrap(),
             )
             .await
             .unwrap();
-        if seed_response.status() != StatusCode::OK {
+        if seed_response.status() != StatusCode::NO_CONTENT {
             let status = seed_response.status();
             let body = response_text(seed_response).await;
             panic!("seed config status {status}: {body}");
@@ -5488,7 +5497,10 @@ cache:
             .oneshot(
                 Request::builder()
                     .uri("/api/config.yaml")
-                    .header(header::AUTHORIZATION, "Bearer config-editor-key")
+                    .header(
+                        header::AUTHORIZATION,
+                        basic("config-editor", "config-editor-key"),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5502,13 +5514,16 @@ cache:
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/config.yaml")
-                    .header(header::AUTHORIZATION, "Bearer config-editor-key")
+                    .header(
+                        header::AUTHORIZATION,
+                        basic("config-editor", "config-editor-key"),
+                    )
                     .body(Body::from(delegated_config))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(delegated_put.status(), StatusCode::OK);
+        assert_eq!(delegated_put.status(), StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]
@@ -5525,8 +5540,8 @@ mounts:
   - type: system_config
     path: /system/live.yaml
 users:
-    - name: config-reader
-      key: config-reader-key
+    - access_key_id: config-reader
+      secret_access_key: config-reader-key
 rules:
     - user: config-reader
       paths: [/system/live.yaml]
@@ -5540,20 +5555,23 @@ cache:
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/config.yaml")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::from(moved_config))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(put.status(), StatusCode::OK);
+        assert_eq!(put.status(), StatusCode::NO_CONTENT);
 
         let moved_get = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/system/live.yaml")
-                    .header(header::AUTHORIZATION, "Bearer config-reader-key")
+                    .header(
+                        header::AUTHORIZATION,
+                        basic("config-reader", "config-reader-key"),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5566,13 +5584,16 @@ cache:
             .oneshot(
                 Request::builder()
                     .uri("/api/config.yaml")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(
+                        header::AUTHORIZATION,
+                        basic("config-reader", "config-reader-key"),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(old_get.status(), StatusCode::NOT_FOUND);
+        assert_eq!(old_get.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -5669,24 +5690,12 @@ cache:
     #[tokio::test]
     async fn json_config_route_is_not_exposed() {
         let state = test_state();
-        *state.config.write().await = ServiceConfig {
-            bucket: "abucket".to_string(),
-            mounts: vec![MountConfig {
-                path: "/api/config.yaml".to_string(),
-                mount_type: "system_config".to_string(),
-                root_path: None,
-                options: Value::Null,
-            }],
-            users: Vec::new(),
-            rules: Vec::new(),
-            cache: CacheConfig::default(),
-        };
         let app = build_app(state.app_state());
         let response = app
             .oneshot(
                 Request::builder()
                     .uri("/api/config")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5698,25 +5707,13 @@ cache:
     #[tokio::test]
     async fn help_route_is_not_supported() {
         let state = test_state();
-        *state.config.write().await = ServiceConfig {
-            bucket: "abucket".to_string(),
-            mounts: vec![MountConfig {
-                path: "/api/config.yaml".to_string(),
-                mount_type: "system_config".to_string(),
-                root_path: None,
-                options: Value::Null,
-            }],
-            users: Vec::new(),
-            rules: Vec::new(),
-            cache: CacheConfig::default(),
-        };
         let app = build_app(state.app_state());
         let response = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/help")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5728,7 +5725,7 @@ cache:
             .oneshot(
                 Request::builder()
                     .uri("/api/help.md")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5967,7 +5964,7 @@ cache:
             .oneshot(
                 Request::builder()
                     .uri("/api/config.yaml")
-                    .header(header::AUTHORIZATION, "Bearer root-test-key")
+                    .header(header::AUTHORIZATION, test_admin())
                     .header(header::HOST, "abucket.example.test")
                     .header("x-forwarded-proto", "https")
                     .body(Body::empty())
@@ -5978,9 +5975,9 @@ cache:
         assert_eq!(response.status(), StatusCode::OK);
         let body = response_text(response).await;
         assert!(body.contains("# `abucket` is an S3-style file API"));
-        assert!(body.contains("curl -H 'Authorization: Bearer <root-key>'"));
+        assert!(body.contains("curl -u '<id>:<secret>'"));
         assert!(body.contains("https://abucket.example.test/api/config.yaml"));
-        assert!(body.contains("curl -I -H 'Authorization: Bearer <key>'"));
+        assert!(body.contains("curl -I -u '<id>:<secret>'"));
         assert!(body.contains("-T ./example.txt"));
         assert!(body.contains("Accept: text/html"));
     }

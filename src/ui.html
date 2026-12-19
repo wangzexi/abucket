@@ -11,10 +11,26 @@
     header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 24px; border-bottom: 1px solid #e5e7eb; background: #ffffff; }
     main { max-width: 960px; margin: 0 auto; padding: 24px 24px 48px; }
     input { font: inherit; }
-    input { min-width: 240px; border: 1px solid #d1d5db; border-radius: 8px; padding: 9px 12px; background: #ffffff; color: #111827; }
+    input { min-width: 0; width: 170px; border: 1px solid #d1d5db; border-radius: 8px; padding: 9px 12px; background: #ffffff; color: #111827; }
     input:focus { outline: none; border-color: #93c5fd; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.12); }
     .bar { margin-bottom: 18px; }
-    .auth { display: flex; justify-content: flex-end; }
+    .auth { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+    .credential-fields { display: flex; align-items: center; }
+    .secret-field {
+      width: 0;
+      margin-inline-start: 0;
+      opacity: 0;
+      overflow: clip;
+      overflow-clip-margin: 4px;
+      transition: width 180ms ease-out, margin-inline-start 180ms ease-out, opacity 160ms ease;
+    }
+    .credential-fields.expanded .secret-field { width: 196px; margin-inline-start: 8px; opacity: 1; }
+    @media (prefers-reduced-motion: reduce) {
+      .secret-field { transition: none; }
+    }
+    button { font: inherit; cursor: pointer; }
+    dialog { width: min(760px, calc(100% - 48px)); border: 1px solid #d1d5db; border-radius: 10px; }
+    dialog textarea { box-sizing: border-box; width: 100%; min-height: 45vh; font: 14px monospace; }
     .crumbs { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 16px; line-height: 1.5; font-weight: 600; color: #9ca3af; }
     .crumbs a { color: #2563eb; text-decoration: none; }
     .crumbs a:hover { color: #1d4ed8; }
@@ -54,8 +70,10 @@
       header { flex-wrap: wrap; align-items: flex-start; padding: 14px 16px; }
       main { padding: 18px 14px 36px; }
       .brand-wrap { width: 100%; }
-      .auth { width: 100%; }
+      .auth, .credential-fields { width: 100%; }
       input { width: 100%; min-width: 0; box-sizing: border-box; }
+      #accessKeyId { flex: 1; }
+      .credential-fields.expanded .secret-field { width: calc((100% - 8px) / 2); }
       .crumbs { font-size: 14px; font-weight: 500; }
       table, thead, tbody, tr, td { display: block; }
       thead { display: none; }
@@ -85,9 +103,15 @@
       <a class="brand" href="/">abucket</a>
       <span class="tagline">S3-style file API</span>
     </div>
-    <div class="auth">
-      <input id="keyInput" type="text" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="User Key">
-    </div>
+    <form class="auth" id="auth">
+      <div class="credential-fields" id="credentialFields">
+        <input id="accessKeyId" type="text" autocapitalize="off" autocomplete="username" spellcheck="false" aria-label="Access Key ID" placeholder="Access Key ID" required>
+        <div class="secret-field" id="secretField" inert>
+          <input id="secretAccessKey" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Secret Access Key" placeholder="Secret Access Key" required>
+        </div>
+      </div>
+      <button type="button" id="openConfig" hidden>配置</button>
+    </form>
   </header>
   <main>
     <div class="bar">
@@ -106,10 +130,31 @@
     </div>
     <div id="helpLine" class="help"></div>
   </main>
+  <dialog id="configEditor">
+    <form method="dialog">
+      <p><label for="configText">配置 YAML</label></p>
+      <textarea id="configText" spellcheck="false"></textarea>
+      <p id="configStatus" role="status"></p>
+      <button type="button" id="saveConfig" hidden>保存</button>
+      <button>关闭</button>
+    </form>
+  </dialog>
   <script>
     var CONFIG_PATH = __CONFIG_PATH_JSON__;
-    var keyName = 'abucket_key';
-    var keyInput = document.getElementById('keyInput');
+    var auth = document.getElementById('auth');
+    var credentialFields = document.getElementById('credentialFields');
+    var secretField = document.getElementById('secretField');
+    var accessKeyId = document.getElementById('accessKeyId');
+    var secretAccessKey = document.getElementById('secretAccessKey');
+    var openConfig = document.getElementById('openConfig');
+    var configEditor = document.getElementById('configEditor');
+    var configText = document.getElementById('configText');
+    var configStatus = document.getElementById('configStatus');
+    var saveConfig = document.getElementById('saveConfig');
+    var credentialsKey = 'abucket_credentials';
+    var credentials = '';
+    var directoryRequest = 0;
+
     var rows = document.getElementById('rows');
     var crumbs = document.getElementById('crumbs');
     var helpLine = document.getElementById('helpLine');
@@ -121,13 +166,11 @@
         return value;
       }
     }
-    function currentKey() { return localStorage.getItem(keyName) || ''; }
-    function setAuthState() {
-      var key = currentKey();
-      if (keyInput.value !== key) keyInput.value = key;
-    }
     function s3Path() {
       return location.pathname.slice(-1) === '/' ? location.pathname : location.pathname + '/';
+    }
+    function objectHref(key) {
+      return '/' + key.split('/').map(encodeURIComponent).join('/');
     }
     function keyPrefixFromPath() {
       var parts = location.pathname.split('/').filter(Boolean);
@@ -146,8 +189,7 @@
     }
     function headers(accept) {
       var h = { Accept: accept || 'application/xml' };
-      var key = currentKey();
-      if (key) h.Authorization = 'Bearer ' + key;
+      if (credentials) h.Authorization = credentials;
       return h;
     }
     function xmlNodes(node, name) {
@@ -296,7 +338,7 @@
         writePreview('<video controls autoplay src="' + objectUrl + '"></video>');
         return Promise.resolve();
       }
-      writePreview('<iframe src="' + objectUrl + '" title="' + safeName + '"></iframe>');
+      writePreview('<iframe sandbox src="' + objectUrl + '" title="' + safeName + '"></iframe>');
       return Promise.resolve();
     }
     var progressWrap = document.getElementById('progressWrap');
@@ -352,8 +394,11 @@
       renderStatus('加载文件...', false);
       showProgress(true);
       setProgressIndeterminate('准备中…');
-      return fetch(href, { method: 'HEAD', headers: { Accept: '*/*' } })
+      var publicHead = credentials ? Promise.resolve(null) :
+        fetch(href, { method: 'HEAD', headers: { Accept: '*/*' } });
+      return publicHead
         .then(function(head) {
+          if (!head) return fetch(href, { headers: headers('*/*') });
           var contentType = (head.headers.get('content-type') || '').toLowerCase();
           if (head.ok && (looksInline(contentType) || looksInlinePath(href))) {
             showProgress(false);
@@ -378,7 +423,7 @@
           if (!res) return null;
           if (res.status === 403 || res.status === 401) {
             showProgress(false);
-            renderStatus('需要访问 key。', true);
+            renderStatus('当前身份无权访问，或凭证无效。', true);
             return null;
           }
           if (!res.ok) {
@@ -449,13 +494,14 @@
       rows.innerHTML = '<tr><td colspan="3" class="' + (isError ? 'error' : 'muted') + '">' + escapeHtml(text) + '</td></tr>';
     }
     function load() {
-      setAuthState();
+      var request = ++directoryRequest;
       renderCrumbs();
       renderStatus('加载中...', false);
       return fetch(listUrl(), { headers: headers() })
         .then(function(res) {
+          if (request !== directoryRequest) return null;
           if (res.status === 403 || res.status === 401) {
-            renderStatus('需要访问 key。', true);
+            renderStatus('当前身份无权访问，或凭证无效。', true);
             return null;
           }
           if (!res.ok) {
@@ -463,6 +509,7 @@
             return null;
           }
           return res.text().then(function(xmlBody) {
+            if (request !== directoryRequest) return;
             var doc = new DOMParser().parseFromString(xmlBody, 'application/xml');
             var prefix = xmlText(doc, 'Prefix') || keyPrefixFromPath();
             var items = [];
@@ -470,7 +517,7 @@
             for (var i = 0; i < prefixes.length; i += 1) {
               var full = xmlText(prefixes[i], 'Prefix');
               var name = full.slice(prefix.length).replace(/\/$/, '');
-              if (name) items.push({ type: 'dir', name: name, href: '/' + full });
+              if (name) items.push({ type: 'dir', name: name, href: objectHref(full) });
             }
             var contents = xmlNodes(doc, 'Contents');
             for (var j = 0; j < contents.length; j += 1) {
@@ -480,7 +527,7 @@
               items.push({
                 type: 'file',
                 name: fileName,
-                href: '/' + fullKey,
+                href: objectHref(fullKey),
                 size: xmlText(contents[j], 'Size'),
                 time: xmlText(contents[j], 'LastModified')
               });
@@ -489,52 +536,137 @@
           });
         });
     }
-    function findFileLink(target) {
-      while (target && target !== rows) {
-        if (target.tagName === 'A' && target.getAttribute('data-kind') === 'file') return target;
-        target = target.parentNode;
-      }
-      return null;
-    }
     helpLine.innerHTML = '<pre><code>'
       + 'bucket=abucket\n'
       + "curl '" + escapeHtml(location.origin) + "/?list-type=2&delimiter=/'\n"
       + "curl -I '" + escapeHtml(location.origin) + "/release/yacd-gh-pages.zip'\n"
-      + "curl -H 'Authorization: Bearer &lt;key&gt;' '" + escapeHtml(location.origin) + "/path/file.txt'\n"
-      + "curl -X PUT -H 'Authorization: Bearer &lt;key&gt;' -T ./file.txt '" + escapeHtml(location.origin) + "/tmp/file.txt'\n"
-      + "curl -X DELETE -H 'Authorization: Bearer &lt;key&gt;' '" + escapeHtml(location.origin) + "/tmp/file.txt'\n"
-      + "curl -H 'Authorization: Bearer &lt;root-key&gt;' '" + escapeHtml(location.origin) + escapeHtml(CONFIG_PATH) + "'"
+      + "curl -u '&lt;id&gt;:&lt;secret&gt;' '" + escapeHtml(location.origin) + "/path/file.txt'\n"
+      + "curl -X PUT -u '&lt;id&gt;:&lt;secret&gt;' -T ./file.txt '" + escapeHtml(location.origin) + "/tmp/file.txt'\n"
+      + "curl -X DELETE -u '&lt;id&gt;:&lt;secret&gt;' '" + escapeHtml(location.origin) + "/tmp/file.txt'\n"
+      + "curl -u '&lt;id&gt;:&lt;secret&gt;' '" + escapeHtml(location.origin) + escapeHtml(CONFIG_PATH) + "'"
       + '</code></pre>';
-    keyInput.addEventListener('blur', function() {
-      var next = keyInput.value.replace(/^\s+|\s+$/g, '');
-      var prev = currentKey();
-      if (next) {
-        localStorage.setItem(keyName, next);
-      } else {
-        localStorage.removeItem(keyName);
-      }
-      if (next !== prev) {
-        load().then(null, function(err) {
-          renderStatus(err && err.message ? err.message : String(err), true);
-        });
-      } else {
-        setAuthState();
-      }
-    });
-    keyInput.addEventListener('keydown', function(event) {
-      if (event.key === 'Enter') keyInput.blur();
-    });
-    rows.addEventListener('click', function(event) {
-      var link = findFileLink(event.target);
-      if (!link) return;
-      event.preventDefault();
-      openFile(link.href, link.textContent || 'download').then(null, function(err) {
+    function refreshDirectory() {
+      load().catch(function(err) {
         renderStatus(err && err.message ? err.message : String(err), true);
       });
+    }
+    function refreshConfigAccess() {
+      var current = credentials;
+      openConfig.hidden = true;
+      if (!current) return;
+      fetch(CONFIG_PATH, { headers: headers('application/yaml'), cache: 'no-store' })
+        .then(function(res) {
+          if (current === credentials) openConfig.hidden = !res.ok;
+        }).catch(function() {});
+    }
+    function restoreCredentials() {
+      try {
+        var saved = JSON.parse(localStorage.getItem(credentialsKey));
+        if (saved && typeof saved.id === 'string' && typeof saved.secret === 'string') {
+          accessKeyId.value = saved.id;
+          secretAccessKey.value = saved.secret;
+        }
+      } catch (err) {}
+    }
+    function applyCredentials() {
+      var id = accessKeyId.value.trim();
+      var secret = secretAccessKey.value;
+      var next = '';
+      if (id && secret) {
+        var bytes = new TextEncoder().encode(id + ':' + secret);
+        next = 'Basic ' + btoa(Array.from(bytes, function(byte) {
+          return String.fromCharCode(byte);
+        }).join(''));
+      }
+      try {
+        if (next) {
+          localStorage.setItem(credentialsKey, JSON.stringify({ id: id, secret: secret }));
+        } else {
+          localStorage.removeItem(credentialsKey);
+        }
+      } catch (err) {}
+      var changed = next !== credentials;
+      credentials = next;
+      return changed;
+    }
+    function credentialsChanged() {
+      if (!applyCredentials()) return;
+      configEditor.close();
+      configText.value = '';
+      refreshDirectory();
+      refreshConfigAccess();
+    }
+    credentialFields.addEventListener('focusin', function() {
+      secretField.inert = false;
+      credentialFields.classList.add('expanded');
     });
-    load().then(null, function(err) {
-      renderStatus(err && err.message ? err.message : String(err), true);
+    credentialFields.addEventListener('focusout', function(event) {
+      if (credentialFields.contains(event.relatedTarget)) return;
+      secretField.inert = true;
+      credentialFields.classList.remove('expanded');
+      credentialsChanged();
     });
+    auth.addEventListener('submit', function(event) {
+      event.preventDefault();
+      if (credentialFields.contains(document.activeElement)) document.activeElement.blur();
+    });
+    openConfig.addEventListener('click', async function() {
+      var current = credentials;
+      try {
+        var response = await fetch(CONFIG_PATH, { headers: headers('application/yaml'), cache: 'no-store' });
+        if (!response.ok) throw new Error('读取配置失败：' + response.status);
+        var yaml = await response.text();
+        if (current !== credentials) return;
+        var writable = (response.headers.get('Allow') || '').includes('PUT');
+        configText.value = yaml;
+        configText.readOnly = !writable;
+        saveConfig.hidden = !writable;
+        configStatus.textContent = '';
+        configEditor.showModal();
+      } catch (err) {
+        renderStatus(err.message, true);
+      }
+    });
+    configEditor.addEventListener('close', function() { configText.value = ''; });
+    saveConfig.addEventListener('click', async function() {
+      saveConfig.disabled = true;
+      try {
+        var requestHeaders = headers('application/json');
+        requestHeaders['Content-Type'] = 'application/yaml';
+        var response = await fetch(CONFIG_PATH, { method: 'PUT', headers: requestHeaders, body: configText.value });
+        if (!response.ok) {
+          var error = await response.json().catch(function() { return {}; });
+          throw new Error(error.error || ('保存配置失败：' + response.status));
+        }
+        configEditor.close();
+        refreshDirectory();
+        refreshConfigAccess();
+      } catch (err) {
+        configStatus.textContent = err.message;
+      } finally {
+        saveConfig.disabled = false;
+      }
+    });
+    document.addEventListener('click', function(event) {
+      if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target.closest('a');
+      if (!link) return;
+      if (link.dataset.kind === 'file') {
+        event.preventDefault();
+        openFile(link.href, link.textContent || 'download').catch(function(err) {
+          renderStatus(err.message, true);
+        });
+      } else if (credentials && (link.dataset.kind === 'dir' || link.closest('.crumbs, .brand-wrap'))) {
+        event.preventDefault();
+        history.pushState(null, '', link.href);
+        refreshDirectory();
+      }
+    });
+    window.addEventListener('popstate', refreshDirectory);
+    restoreCredentials();
+    applyCredentials();
+    refreshDirectory();
+    refreshConfigAccess();
   </script>
 </body>
 </html>

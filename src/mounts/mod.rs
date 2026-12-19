@@ -1,8 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
-
-use tokio::sync::RwLock;
-
-use crate::{QuarkBackend, QuarkOpenSharedState, config};
+use crate::config;
 
 pub(crate) mod github_releases;
 pub(crate) mod options;
@@ -130,27 +126,6 @@ pub(crate) fn resolve_github_release_mounts(
             ))
         })
         .collect()
-}
-
-pub(crate) fn backend_from_mount(
-    config_file_path: PathBuf,
-    service_config: Arc<RwLock<config::ServiceConfig>>,
-    shared: Arc<QuarkOpenSharedState>,
-    mount: ResolvedMount,
-) -> Option<(String, QuarkBackend)> {
-    match mount {
-        ResolvedMount::QuarkOpen {
-            remote_key,
-            config,
-            path,
-        } => Some((
-            remote_key,
-            QuarkBackend::Open(
-                quark_open::client(config, &path, config_file_path, service_config, shared).ok()?,
-            ),
-        )),
-        _ => None,
-    }
 }
 
 fn mount_matches_for_type(mount: &config::MountConfig, path: &str) -> bool {

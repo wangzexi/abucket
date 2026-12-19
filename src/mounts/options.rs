@@ -57,6 +57,14 @@ fn resolve_secret(
     let Some(value) = value.as_str() else {
         bail!("options.{key} must be a string");
     };
+    resolve_secret_value(value, &format!("options.{key}"), lookup)
+}
+
+pub(crate) fn resolve_secret_value(
+    value: &str,
+    field: &str,
+    lookup: impl FnOnce(&str) -> Option<String>,
+) -> Result<Option<String>> {
     if value.trim().is_empty() {
         return Ok(None);
     }
@@ -69,16 +77,16 @@ fn resolve_secret(
                     c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
                 })
             {
-                bail!("options.{key} has an invalid environment variable name");
+                bail!("{field} has an invalid environment variable name");
             }
             lookup(name).ok_or_else(|| {
-                anyhow::anyhow!("environment variable {name} for options.{key} is not set")
+                anyhow::anyhow!("environment variable {name} for {field} is not set")
             })?
         } else {
             value.to_string()
         };
     if resolved.trim().is_empty() {
-        bail!("options.{key} must not be empty");
+        bail!("{field} must not be empty");
     }
     Ok(Some(resolved))
 }

@@ -1,17 +1,18 @@
 use std::{
     collections::{HashMap, HashSet},
     env,
+    fs::OpenOptions,
+    io::Write,
     path::{Path, PathBuf},
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::mounts::normalize_virtual_path;
 
@@ -22,7 +23,7 @@ pub(crate) struct ServiceConfig {
     #[serde(default = "default_mounts")]
     pub(crate) mounts: Vec<MountConfig>,
     #[serde(default)]
-    pub(crate) users: Vec<KeyConfig>,
+    pub(crate) users: Vec<UserConfig>,
     #[serde(default)]
     pub(crate) rules: Vec<AuthRule>,
     #[serde(default)]
@@ -41,16 +42,24 @@ pub(crate) struct MountConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct KeyConfig {
-    pub(crate) name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub(crate) key_hash: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub(crate) key_hint: String,
+#[serde(deny_unknown_fields)]
+pub(crate) struct UserConfig {
+    pub(crate) access_key_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) secret_access_key: Option<String>,
     #[serde(default = "default_true")]
     pub(crate) enabled: bool,
-    #[serde(default, skip_serializing)]
-    pub(crate) key: Option<String>,
+}
+
+impl UserConfig {
+    pub(crate) fn resolved_secret(&self) -> Result<Option<String>> {
+        let Some(secret) = &self.secret_access_key else {
+            return Ok(None);
+        };
+        crate::mounts::options::resolve_secret_value(secret, "secret_access_key", |name| {
+            env::var(name).ok()
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -154,10 +163,14 @@ pub(crate) fn save_config_to_file(config_path: &Path, config: &ServiceConfig) ->
     }
     let raw = serde_yaml::to_string(config)?;
     let tmp = config_path.with_extension("yaml.tmp");
-    std::fs::write(&tmp, raw.as_bytes())?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    let file = std::fs::File::open(&tmp)?;
+    options.mode(0o600);
+    let mut file = options.open(&tmp)?;
+    #[cfg(unix)]
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(raw.as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&tmp, config_path)
         .with_context(|| format!("failed to replace config {}", config_path.display()))?;
@@ -175,22 +188,9 @@ pub(crate) fn parse_config_yaml(bytes: &[u8]) -> Result<ServiceConfig> {
  */
 
 pub(crate) fn normalize_config(mut config: ServiceConfig) -> Result<ServiceConfig> {
-    if config.bucket == "atree" {
-        config.bucket = "abucket".to_string();
-    }
-
     for mount in &mut config.mounts {
         if mount.mount_type == "system_config" {
             mount.root_path = None;
-        }
-    }
-    for user in &mut config.users {
-        if let Some(plain) = user.key.take() {
-            if plain.len() < 8 {
-                bail!("key for user '{}' must be at least 8 characters", user.name);
-            }
-            user.key_hash = hash_key(&plain);
-            user.key_hint = key_hint(&plain);
         }
     }
     validate_config(&config)?;
@@ -202,7 +202,29 @@ pub(crate) fn commented_yaml(
     public_base_url: &str,
     config_path: &str,
 ) -> Result<String> {
-    let yaml = serde_yaml::to_string(config)?;
+    let mut public = config.clone();
+    for user in &mut public.users {
+        if user
+            .secret_access_key
+            .as_deref()
+            .is_some_and(|value| !is_env_reference(value))
+        {
+            user.secret_access_key = None;
+        }
+    }
+    for mount in &mut public.mounts {
+        if let Some(options) = mount.options.as_object_mut() {
+            for field in mount_secret_fields(&mount.mount_type) {
+                if options
+                    .get(*field)
+                    .is_some_and(|value| !value.as_str().is_some_and(is_env_reference))
+                {
+                    options.remove(*field);
+                }
+            }
+        }
+    }
+    let yaml = serde_yaml::to_string(&public)?;
     Ok(format!(
         "{}{}",
         config_yaml_comments(public_base_url, config_path),
@@ -210,11 +232,66 @@ pub(crate) fn commented_yaml(
     ))
 }
 
+pub(crate) fn retain_hidden_secrets(config: &mut ServiceConfig, current: &ServiceConfig) {
+    for user in &mut config.users {
+        if user.secret_access_key.is_none() {
+            user.secret_access_key = current
+                .users
+                .iter()
+                .find(|previous| previous.access_key_id == user.access_key_id)
+                .and_then(|previous| previous.secret_access_key.clone());
+        }
+    }
+
+    for mount in &mut config.mounts {
+        let Some(previous) = current.mounts.iter().find(|previous| {
+            previous.path == mount.path
+                && previous.mount_type == mount.mount_type
+                && previous.root_path == mount.root_path
+        }) else {
+            continue;
+        };
+        for field in mount_secret_fields(&mount.mount_type) {
+            if mount.options.get(*field).is_none() {
+                if let Some(value) = previous.options.get(*field) {
+                    // An absent options map is valid input for mounts with optional options.
+                    if mount.options.is_null() {
+                        mount.options = Value::Object(Default::default());
+                    }
+                    if let Some(options) = mount.options.as_object_mut() {
+                        options.insert((*field).to_string(), value.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_env_reference(value: &str) -> bool {
+    value
+        .strip_prefix("${")
+        .and_then(|name| name.strip_suffix('}'))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name.chars().enumerate().all(|(index, ch)| {
+                    ch == '_' || ch.is_ascii_alphabetic() || (index > 0 && ch.is_ascii_digit())
+                })
+        })
+}
+
+fn mount_secret_fields(mount_type: &str) -> &'static [&'static str] {
+    match mount_type {
+        "s3" => &["secret_key", "session_token"],
+        "github_releases" => &["token"],
+        "quark_open" => &["access_token", "refresh_token", "sign_key"],
+        _ => &[],
+    }
+}
+
 fn config_yaml_comments(public_base_url: &str, config_path: &str) -> String {
     format!(
         r#"# abucket config
 # This is the live service config. Comments are ignored on PUT.
-# If ABUCKET_ROOT_KEY is set, that key is treated as user `root`.
 #
 # bucket: path-style S3 bucket name used by clients. Default: abucket.
 # mounts: ordered mount table. Later mounts have higher priority.
@@ -236,17 +313,16 @@ fn config_yaml_comments(public_base_url: &str, config_path: &str) -> String {
 #   path is one mounted file path, not a directory. Example: {config_path}
 #   if you move this path, rules must target the new path; the old path will 404.
 #
-# users: named users. Do not store plaintext keys here.
-# users[].key: allowed only in PUT; the service stores key_hash/key_hint and never returns key.
-# users[].key_hash: sha256:<hex> hash generated from key.
-# users[].key_hint: short non-secret hint for humans.
+# users[].access_key_id: identifier used by Web, S3 and rules.
+# users[].secret_access_key: secret value or ${{VARIABLE_NAME}} reference.
+#   GET omits literal secrets. PUT keeps omitted secrets for existing users and mounts.
 # rules: default-deny allow-list.
-# rules[].user: anonymous, root, or a name from users.
+# rules[].user: anonymous or an access_key_id from users.
 # rules[].paths: service paths such as /public, /public/*, or /*.
 # rules[].actions: ListBucket, HeadObject, GetObject, PutObject, DeleteObject, or *.
 #   /public/* matches descendants at any depth, but not /public itself.
+#   To manage live config, explicitly grant GetObject or PutObject on {config_path}.
 # rules only grant access; writable paths still need a writable mount.
-# requests that match no rule are denied unless the caller is `root`.
 #
 # cache.enabled: enable local tree cache for ListBucket responses and object GET/HEAD reads.
 #   GitHub release mounts also cache mount metadata behind the same TTL.
@@ -256,11 +332,11 @@ fn config_yaml_comments(public_base_url: &str, config_path: &str) -> String {
 # `abucket` is an S3-style file API with one mounted system config file.
 #
 # Examples:
-#   curl -H 'Authorization: Bearer <root-key>' '{public_base_url}{config_path}'
-#   curl -X PUT -H 'Authorization: Bearer <root-key>' --data @config.yaml '{public_base_url}{config_path}'
-#   curl -I -H 'Authorization: Bearer <key>' '{public_base_url}/public/example.txt'
-#   curl -H 'Authorization: Bearer <key>' '{public_base_url}/?list-type=2&delimiter=/&prefix=public/'
-#   curl -X PUT -H 'Authorization: Bearer <key>' -T ./example.txt '{public_base_url}/public/example.txt'
+#   curl -u '<id>:<secret>' '{public_base_url}{config_path}'
+#   curl -X PUT -u '<id>:<secret>' --data @config.yaml '{public_base_url}{config_path}'
+#   curl -I -u '<id>:<secret>' '{public_base_url}/public/example.txt'
+#   curl -u '<id>:<secret>' '{public_base_url}/?list-type=2&delimiter=/&prefix=public/'
+#   curl -X PUT -u '<id>:<secret>' -T ./example.txt '{public_base_url}/public/example.txt'
 #   curl -H 'Accept: text/html' '{public_base_url}/public/'
 #   curl -H 'Accept: application/xml' '{public_base_url}/public/'
 
@@ -442,24 +518,30 @@ pub(crate) fn validate_config(config: &ServiceConfig) -> Result<()> {
         bail!("config.mounts must contain at least one system_config mount");
     }
 
-    let mut names = HashSet::new();
-    for key in &config.users {
-        if key.name.trim().is_empty() {
-            bail!("user name cannot be empty");
+    let mut ids = HashSet::new();
+    for user in &config.users {
+        let id = &user.access_key_id;
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || b"-_".contains(&ch))
+        {
+            bail!("access_key_id must contain only ASCII letters, digits, hyphens or underscores");
         }
-        if !names.insert(key.name.clone()) {
-            bail!("duplicate user '{}'", key.name);
+        if id == "anonymous" || !ids.insert(id) {
+            bail!("duplicate or reserved access_key_id '{id}'");
         }
-        if matches!(key.name.as_str(), "anonymous" | "root") {
-            bail!("user '{}' uses a reserved name", key.name);
-        }
-        if key.enabled && !key.key_hash.starts_with("sha256:") {
-            bail!("user '{}' needs key_hash or key", key.name);
+        if user.enabled
+            && user
+                .resolved_secret()?
+                .is_none_or(|secret| secret.len() < 8)
+        {
+            bail!("user '{id}' needs a secret_access_key of at least 8 bytes");
         }
     }
 
     for rule in &config.rules {
-        if rule.user != "anonymous" && rule.user != "root" && !names.contains(&rule.user) {
+        if rule.user != "anonymous" && !ids.contains(&rule.user) {
             bail!("rule references missing user '{}'", rule.user);
         }
         if rule.actions.is_empty() || rule.paths.is_empty() {
@@ -510,21 +592,4 @@ fn validate_http_url(url: &str, field: &str) -> Result<()> {
         bail!("{field} must use http or https");
     }
     Ok(())
-}
-
-pub(crate) fn hash_key(key: &str) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(key.as_bytes())))
-}
-
-fn key_hint(key: &str) -> String {
-    let prefix = key.chars().take(4).collect::<String>();
-    let suffix = key
-        .chars()
-        .rev()
-        .take(4)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect::<String>();
-    format!("{prefix}...{suffix}")
 }
